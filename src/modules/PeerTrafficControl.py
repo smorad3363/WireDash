@@ -27,6 +27,7 @@ class TrafficControl:
         self.verified = False
         self.batch = None
         self.roots_checked = set()
+        self.leaf_queues = {}
         self.upload_checked = False
         for old in self.applied.values():
             old['rules'] = [(d,i,[ipaddress.ip_network(a) for a in addresses]) for d,i,addresses in old['rules']]
@@ -47,9 +48,16 @@ class TrafficControl:
         if self.batch is not None and not force:
             return
         data = dict(self.ownership)
-        data['applied'] = {key:dict(desired=value['desired'], complete=value.get('complete',False), rules=[
-            (d,i,[str(a) for a in addresses]) for d,i,addresses in value['rules']])
-            for key,value in self.applied.items()}
+        data['applied'] = {
+            key: {
+                'desired': value['desired'],
+                'complete': value.get('complete', False),
+                'indexed_filters': value.get('indexed_filters', False),
+                'rules': [(direction, identifier, [str(address) for address in addresses])
+                          for direction, identifier, addresses in value['rules']],
+            }
+            for key, value in self.applied.items()
+        }
         self.save_ownership(data)
 
     def delete(self, *args):
@@ -57,7 +65,11 @@ class TrafficControl:
             self.command(*args)
         except subprocess.CalledProcessError as error:
             output = str(error.output)
-            if not any(message in output for message in ('No such file', 'Cannot find', 'Invalid handle', "Parent Qdisc doesn't exist", 'Cannot delete qdisc with handle of zero')):
+            if not any(message in output for message in (
+                'No such file', 'Cannot find', 'Invalid handle', 'Specified filter handle not found',
+                'Filter with specified priority/protocol not found', "Parent Qdisc doesn't exist",
+                'Cannot delete qdisc with handle of zero',
+            )):
                 raise
 
     def qdiscs(self, dev):
@@ -66,7 +78,9 @@ class TrafficControl:
     def ensure_root(self, dev):
         if dev in self.roots_checked:
             return
-        roots = [q for q in self.qdiscs(dev) if q.get('root')]
+        queues = self.qdiscs(dev)
+        roots = [q for q in queues if q.get('root')]
+        self.leaf_queues[dev] = {q.get('parent') for q in queues if q['kind'] == 'fq_codel'}
         meaningful = [q for q in roots if q['kind'] != 'noqueue']
         if dev == self.ifb and self.ownership.get('ifb_created'):
             meaningful = [q for q in meaningful if q.get('handle') != '0:']
@@ -118,28 +132,44 @@ class TrafficControl:
             raise ValueError('Speed enforcement requires unambiguous host addresses')
         return networks
 
+    @staticmethod
+    def filter_selector(address, identifier, indexed=True):
+        protocol = 'ip' if address.version == 4 else 'ipv6'
+        if not indexed:
+            return ('protocol', protocol, 'pref', str(identifier))
+        # A flower classifier hashes host addresses within its priority.
+        # One priority per protocol avoids scanning a classifier per peer.
+        priority = '1' if address.version == 4 else '2'
+        return ('protocol', protocol, 'pref', priority, 'handle', hex(identifier), 'flower')
+
+    def remove_filters(self, rules, indexed):
+        for direction, identifier, addresses in rules:
+            dev = self.interface if direction == 'download' else self.ifb
+            for index, address in enumerate(addresses):
+                selector = self.filter_selector(address, identifier + index, indexed)
+                self.delete('tc', 'filter', 'del', 'dev', dev, 'parent', '7a00:', *selector)
+                if direction == 'upload':
+                    self.delete('tc', 'filter', 'del', 'dev', self.interface, 'parent', 'ffff:', *selector)
+
     def remove(self, key):
         old = self.applied.get(key)
         if not old:
             return
         old['complete'] = False
         self.persist()
-        for direction, identifier, addresses in old['rules']:
+        # A failed legacy upgrade can have both sets of filters in the kernel.
+        self.remove_filters(old['rules'], indexed=True)
+        if not old.get('indexed_filters', False):
+            self.remove_filters(old['rules'], indexed=False)
+        for direction, identifier, _ in old['rules']:
             dev = self.interface if direction == 'download' else self.ifb
-            for index, address in enumerate(addresses):
-                protocol = 'ip' if address.version == 4 else 'ipv6'
-                pref = str(identifier + index)
-                self.delete('tc', 'filter', 'del', 'dev', dev, 'parent', '7a00:',
-                             'protocol', protocol, 'pref', pref)
-                if direction == 'upload':
-                    self.delete('tc', 'filter', 'del', 'dev', self.interface, 'parent', 'ffff:',
-                                 'protocol', protocol, 'pref', pref)
             self.delete('tc', 'class', 'del', 'dev', dev, 'classid', f'7a00:{identifier:x}')
         del self.applied[key]
         self.persist()
 
     def reconcile(self, desired):
         self.roots_checked = set()
+        self.leaf_queues = {}
         self.upload_checked = False
         # Validate every identity/address before changing any queue.
         claimed = {}
@@ -171,22 +201,29 @@ class TrafficControl:
         for key, value in desired.items():
             if not any(value['caps'].values()):
                 continue
-            if key in self.applied and self.applied[key].get('complete'):
+            previous = self.applied.get(key)
+            if previous and previous.get('complete'):
                 continue
-            if key in self.applied:
-                self.remove(key)
             addresses = self.addresses(value['address'])
             if len(addresses) > 8:
                 raise ValueError('Too many peer addresses')
             rules = []
-            # Allocate small stable blocks; resolve collisions before installation.
-            identifier = 8 + (int(hashlib.sha256(key.encode()).hexdigest()[:6], 16) % 7000) * 8
-            if len(used) >= 8190:
-                raise RuntimeError('Speed class capacity exceeded')
-            while identifier in used:
-                identifier = 8 if identifier >= 65520 else identifier + 8
-            used.add(identifier)
-            self.applied[key] = {'desired':deepcopy(value), 'rules':rules, 'complete':False}
+            if previous and previous['rules']:
+                # Replace unchanged caps in place. Old filters may still hold
+                # references to these classes until the indexed rules exist.
+                identifier = previous['rules'][0][1]
+            else:
+                # Allocate small stable blocks; resolve collisions before installation.
+                identifier = 8 + (int(hashlib.sha256(key.encode()).hexdigest()[:6], 16) % 7000) * 8
+                if len(used) >= 8190:
+                    raise RuntimeError('Speed class capacity exceeded')
+                while identifier in used:
+                    identifier = 8 if identifier >= 65520 else identifier + 8
+                used.add(identifier)
+            self.applied[key] = {
+                'desired': deepcopy(value), 'rules': rules, 'complete': False,
+                'indexed_filters': previous.get('indexed_filters', False) if previous else True,
+            }
             for direction, rate in value['caps'].items():
                 if rate is None:
                     continue
@@ -199,17 +236,17 @@ class TrafficControl:
                 self.persist()
                 self.command('tc', 'class', 'replace', 'dev', dev, 'parent', '7a00:', 'classid', classid,
                              'htb', 'rate', f'{rate}mbit', 'ceil', f'{rate}mbit', 'burst', '16k', 'cburst', '16k')
-                self.command('tc', 'qdisc', 'replace', 'dev', dev, 'parent', classid, 'fq_codel',
-                             'limit', '128', 'flows', '128')
+                if classid not in self.leaf_queues[dev]:
+                    self.command('tc', 'qdisc', 'replace', 'dev', dev, 'parent', classid, 'fq_codel',
+                                 'limit', '128', 'flows', '128')
                 for index, address in enumerate(addresses):
-                    protocol = 'ip' if address.version == 4 else 'ipv6'
                     field = 'dst_ip' if direction == 'download' else 'src_ip'
-                    pref = str(identifier + index)
+                    selector = self.filter_selector(address, identifier + index)
                     self.command('tc', 'filter', 'replace', 'dev', dev, 'parent', '7a00:',
-                                 'protocol', protocol, 'pref', pref, 'flower', field, str(address), 'classid', classid)
+                                 *selector, field, str(address), 'classid', classid)
                     if direction == 'upload':
                         self.command('tc', 'filter', 'replace', 'dev', self.interface, 'parent', 'ffff:',
-                                     'protocol', protocol, 'pref', pref, 'flower', 'src_ip', str(address),
+                                     *selector, 'src_ip', str(address),
                                      'action', 'mirred', 'egress', 'redirect', 'dev', self.ifb)
 
             pending_keys.append(key)
@@ -222,7 +259,11 @@ class TrafficControl:
                 handle.flush()
                 self.command('tc','-batch',handle.name)
         for key in pending_keys:
-            self.applied[key]['complete'] = True
+            entry = self.applied[key]
+            if not entry['indexed_filters']:
+                self.remove_filters(entry['rules'], indexed=False)
+                entry['indexed_filters'] = True
+            entry['complete'] = True
         if pending_keys:
             self.persist()
 
