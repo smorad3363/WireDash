@@ -90,6 +90,10 @@ def udp_server(sock):
 def measure_udp(mode):
     result=json.loads(ns(sys.executable,'-c',UDP_CLIENT,mode));print('UDP '+mode,json.dumps(result),flush=True);return result['mbps']
 
+def download_filters():
+    entries = json.loads(run('tc', '-j', 'filter', 'show', 'dev', 'wgtest0', 'parent', '7a00:'))
+    return [entry for entry in entries if entry.get('options', {}).get('handle')]
+
 if __name__=='__main__':
     assert os.environ.get('WIREDASH_DISPOSABLE_KERNEL_TEST')=='1','Disposable container only'
     run('ip','netns','add','speedclient')
@@ -150,6 +154,42 @@ if __name__=='__main__':
     desired['test']['caps']['upload']=None;adapter.reconcile(desired)
     assert measure('U')>4
     assert 6<measure('D')<9.5
+
+    # Capped IPv4 peers share the same priority, and removing one peer
+    # removes only its own handle.
+    two_capped = dict(desired, control={
+        'caps': {'download': 8, 'upload': None},
+        'address': '10.230.0.3/32', 'generation': 'test-control',
+    })
+    adapter.reconcile(two_capped)
+    entries = download_filters()
+    assert len(entries) == 2
+    assert {entry['pref'] for entry in entries} == {1}, entries
+    assert len({entry['options']['handle'] for entry in entries}) == 2
+    adapter.reconcile(desired)
+    entries = download_filters()
+    assert len(entries) == 1 and entries[0]['options']['keys']['dst_ip'] == '10.230.0.2', entries
+    assert 6 < measure('D') < 9.5
+    assert json.loads(control(sys.executable, '-c', CLIENT, 'D'))['mbps'] > 12
+
+    # Recreate an active pre-upgrade filter with its original saved state.
+    # The next worker must remove that priority and reinstall the same cap.
+    old_state = json.loads(json.dumps(saved))
+    old_entry = old_state['applied']['test']
+    old_entry.pop('indexed_filters')
+    direction, identifier, addresses = old_entry['rules'][0]
+    assert direction == 'download' and len(addresses) == 1
+    classid = f'7a00:{identifier:x}'
+    run('tc', 'filter', 'del', 'dev', 'wgtest0', 'parent', '7a00:',
+        'protocol', 'ip', 'pref', '1', 'handle', hex(identifier), 'flower')
+    run('tc', 'filter', 'add', 'dev', 'wgtest0', 'parent', '7a00:',
+        'protocol', 'ip', 'pref', str(identifier), 'flower', 'dst_ip', addresses[0], 'classid', classid)
+    assert {entry['pref'] for entry in download_filters()} == {identifier}
+    adapter = TrafficControl('wgtest0', old_state, save)
+    adapter.reconcile(desired)
+    assert len(download_filters()) == 1 and download_filters()[0]['pref'] == 1
+    assert 6 < measure('D') < 9.5
+
     # A failed filter installation is retried after durable intent/restart.
     adapter.reconcile({})
     original=adapter.run;injected=[False]
