@@ -4,6 +4,7 @@ import LocaleText from "@/components/text/localeText.vue";
 import PeersDefaultSettingsInput from "@/components/settingsComponent/peersDefaultSettingsInput.vue";
 import PeerTrafficFactorDefault from "@/components/settingsComponent/peerTrafficFactorDefault.vue";
 import SpeedPolicyEditor from './speedPolicyEditor.vue';
+import PeerSharingEditor from './peerSharingEditor.vue';
 </script>
 
 <template>
@@ -33,6 +34,7 @@ import SpeedPolicyEditor from './speedPolicyEditor.vue';
 			</div>
 		</div>
 		<SpeedPolicyEditor />
+		<PeerSharingEditor />
 	</div>
 </template>
 

@@ -154,6 +154,13 @@ class Peer:
             if not CheckAddress(newAllowedIPs):
                     return False, "Allowed IPs entry format is incorrect"
 
+            try:
+                self.configuration.prepareSharingRoute(self.id, newAllowedIPs)
+            except Exception:
+                current_app.logger.exception("Could not update sharing rules for peer route")
+                if psk_exist:
+                    os.remove(uid)
+                return False, "Could not update peer route"
             command = [self.configuration.Protocol, "set", self.configuration.Name, "peer", self.id, "allowed-ips", newAllowedIPs, "preshared-key", uid if psk_exist else "/dev/null"]
             updateAllowedIp = subprocess.check_output(command, stderr=subprocess.STDOUT)
 

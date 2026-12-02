@@ -19,6 +19,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Speed settings editor interactions
         run: node tests/test_speed_editor.mjs
+      - name: Sharing detection and policy persistence
+        run: python3 tests/test_sharing_guard.py
       - name: Verify getLink fix
         run: python3 tests/check_patch.py
       - name: SQLite WAL connection and watchdog regression
@@ -84,6 +86,10 @@ jobs:
             -e WIREDASH_DISPOSABLE_KERNEL_TEST=1 -v "$PWD:/candidate:ro" \
             --entrypoint /opt/wgdashboard/src/venv/bin/python3 \
             ghcr.io/smorad3363/wiredash:sha-${{ github.sha }} /candidate/tests/test_speed_kernel.py
+          docker run --rm --privileged --network none \
+            -e WIREDASH_DISPOSABLE_KERNEL_TEST=1 -v "$PWD:/candidate:ro" \
+            --entrypoint /opt/wgdashboard/src/venv/bin/python3 \
+            ghcr.io/smorad3363/wiredash:sha-${{ github.sha }} /candidate/tests/test_sharing_kernel.py
       # Do not advertise a new version to the installer until its image is
       # published AND regression tests pass on that image.
       - name: Promote latest successfully published commit

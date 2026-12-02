@@ -66,6 +66,8 @@ jobs:
 
       - name: Speed settings editor interactions
         run: node tests/test_speed_editor.mjs
+      - name: Sharing detection and policy persistence
+        run: python3 tests/test_sharing_guard.py
       - name: ShellCheck
         run: shellcheck -S warning install.sh deploy/wgdashbackup.sh deploy/wgd-watchdog.sh tests/smoke.sh tests/run_synthetic_benchmark.sh
       - name: Compose parse
@@ -241,3 +243,6 @@ jobs:
           docker run --rm --privileged --network none -e WIREDASH_DISPOSABLE_KERNEL_TEST=1 \
             -v "$PWD:/candidate:ro" --entrypoint /opt/wgdashboard/src/venv/bin/python3 \
             wiredash:pr-check /candidate/tests/test_speed_kernel.py
+          docker run --rm --privileged --network none -e WIREDASH_DISPOSABLE_KERNEL_TEST=1 \
+            -v "$PWD:/candidate:ro" --entrypoint /opt/wgdashboard/src/venv/bin/python3 \
+            wiredash:pr-check /candidate/tests/test_sharing_kernel.py

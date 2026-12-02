@@ -1,5 +1,7 @@
 """Private admin-session routes; never usable with a bot API key."""
 import secrets
+import sqlite3
+import subprocess
 from urllib.parse import urlsplit
 from flask import Blueprint, request, session, jsonify
 from .PeerState import configuration_lock
@@ -94,4 +96,19 @@ def make_blueprint(configurations, dashboard, prefix=''):
                 return jsonify(status=True,data=result,csrf=session['speed_csrf'])
             except (ValueError,KeyError,TypeError):
                 return jsonify(status=False,message='Invalid policy or stale account; reload'),409
+
+    @ui.route('/sharing', methods=['GET', 'POST'])
+    def sharing():
+        guard = getattr(dashboard, 'SharingGuard', None)
+        if guard is None:
+            return jsonify(status=False, message='Sharing controls are unavailable'), 503
+        try:
+            if request.method == 'POST':
+                guard.save(request.get_json(silent=True))
+            session.setdefault('speed_csrf', secrets.token_urlsafe(32))
+            return jsonify(status=True, data=guard.snapshot(), csrf=session['speed_csrf'])
+        except (ValueError, KeyError, TypeError):
+            return jsonify(status=False, message='Invalid settings or stale revision. Reload and try again.'), 409
+        except (OSError, sqlite3.Error, subprocess.SubprocessError, RuntimeError):
+            return jsonify(status=False, message='Sharing controls are temporarily unavailable'), 503
     return ui
