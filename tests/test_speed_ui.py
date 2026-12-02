@@ -47,4 +47,23 @@ class Auth(unittest.TestCase):
         self.assertEqual(self.client.post('/api/ui/speed/settings',json={},headers={
             'X-Speed-CSRF':'token','Origin':'http://localhost'}).status_code,409)
 
+    def test_sharing_requires_admin_session_and_same_origin_for_writes(self):
+        from tempfile import TemporaryDirectory
+        from modules.PeerSharing import PeerSharing
+        from modules.PeerSharingPolicy import DEFAULT_POLICY
+
+        with TemporaryDirectory() as folder:
+            path = '/api/ui/speed/sharing'
+            self.cfg.SharingGuard = PeerSharing(Path(folder) / 'sharing.db')
+            self.assertEqual(self.client.get(path).status_code, 403)
+            self.login()
+            self.assertEqual(self.client.get(path, headers={'wg-dashboard-apikey': 'x'}).status_code, 403)
+            self.assertEqual(self.client.get(path).get_json()['data']['policy']['mode'], 'off')
+            payload = {'revision': 0, 'policy': {**DEFAULT_POLICY, 'mode': 'observe'}}
+            self.assertEqual(self.client.post(path, json=payload).status_code, 403)
+            headers = {'X-Speed-CSRF': 'token', 'Origin': 'http://localhost'}
+            self.assertEqual(self.client.post(path, json=payload, headers=headers).status_code, 200)
+            self.assertEqual(self.client.post(path, json=payload, headers=headers).status_code, 409)
+            self.assertEqual(self.client.get(path).get_json()['data']['policy']['mode'], 'observe')
+
 if __name__=='__main__':unittest.main()

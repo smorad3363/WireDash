@@ -31,6 +31,7 @@ from modules.PeerLimits import parse_creation_limits
 from modules.BackupPanelBridge import backup_panel_call
 from urllib.parse import urlsplit
 from modules.PeerState import locked_configuration_route, PeerConfigurationError
+from modules.PeerSharing import PeerSharing
 from modules.ConfigurationReadModel import configuration_info_payload, ui_configuration_page
 from modules.DashboardConfig import DashboardConfig
 from modules.WireguardConfiguration import WireguardConfiguration
@@ -102,7 +103,7 @@ def peerInformationBackgroundThread():
                         c = WireguardConfigurations.get(name)
                         if c.getStatus():
                             c.getPeersLatestHandshake()
-                            c.getPeersTransfer()
+                            received = c.getPeersTransfer()
                             c.getPeersEndpoint()
                             c.getPeers()
                             if DashboardConfig.GetConfig('WireGuardConfiguration', 'peer_tracking')[1] is True:
@@ -115,6 +116,11 @@ def peerInformationBackgroundThread():
                             c.getRestrictedPeersList()
                             if getattr(c, 'SpeedController', None):
                                 c.SpeedController.tick()
+                            if DashboardConfig.SharingGuard is not None:
+                                try:
+                                    DashboardConfig.SharingGuard.tick(c, received)
+                                except Exception:
+                                    app.logger.exception("Could not update sharing controls for %s", name)
             except Exception as e:
                 app.logger.exception("[WGDashboard] Background Thread #1 Error")
 
@@ -213,6 +219,11 @@ app.json = CustomJsonEncoder(app)
 with app.app_context():
     SystemStatus = SystemStatus()
     DashboardConfig = DashboardConfig()
+    try:
+        DashboardConfig.SharingGuard = PeerSharing(os.path.join("db", "peer-sharing.db"))
+    except (OSError, ValueError, sqlite3.Error):
+        app.logger.exception("Could not open the sharing controls database")
+        DashboardConfig.SharingGuard = None
     EmailSender = EmailSender(DashboardConfig)
     AllPeerShareLinks: PeerShareLinks = PeerShareLinks(DashboardConfig, WireguardConfigurations)
     AllPeerJobs: PeerJobs = PeerJobs(DashboardConfig, WireguardConfigurations, AllPeerShareLinks)
@@ -221,6 +232,13 @@ with app.app_context():
     DashboardWebHooks: DashboardWebHooks = DashboardWebHooks(DashboardConfig)
     NewConfigurationTemplates: NewConfigurationTemplates = NewConfigurationTemplates()
     InitWireguardConfigurationsList(startup=True)
+    if DashboardConfig.SharingGuard is not None:
+        for configuration in WireguardConfigurations.values():
+            if configuration.getStatus():
+                try:
+                    DashboardConfig.SharingGuard.tick(configuration, restore=True)
+                except Exception:
+                    app.logger.exception("Could not restore sharing controls for %s", configuration.Name)
     # Reuse the existing dashboard settings route; global factor changes are
     # durable internal metering transitions, never new bot-facing APIs.
     DashboardConfig.on_traffic_factor_change = AllPeerJobs.set_global_factor

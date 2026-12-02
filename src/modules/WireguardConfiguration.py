@@ -659,6 +659,7 @@ class WireguardConfiguration:
 
     def _set_peer_route(self, row):
         import tempfile
+        self.prepareSharingRoute(row["id"], row["allowed_ip"])
         # A private PSK file is never left behind on a subprocess failure.
         with tempfile.TemporaryDirectory(prefix="wiredash-peer-") as directory:
             psk_path = "/dev/null"
@@ -671,6 +672,16 @@ class WireguardConfiguration:
                 self.Protocol, "set", self.Name, "peer", row["id"],
                 "allowed-ips", row["allowed_ip"].replace(" ", ""),
                 "preshared-key", psk_path], stderr=subprocess.STDOUT)
+
+    def _get_sharing_guard(self):
+        if self.Protocol == "wg":
+            return getattr(getattr(self, "DashboardConfig", None), "SharingGuard", None)
+        return None
+
+    def prepareSharingRoute(self, key, addresses):
+        guard = self._get_sharing_guard()
+        if guard is not None:
+            guard.prepare_route(self.Name, key, addresses)
 
     @locked_peer_state
     def resetPeerData(self, key, mode):
@@ -805,6 +816,12 @@ class WireguardConfiguration:
                         self.SpeedStore.forget(conn, peer.id)
                 if allowed:
                     active_changed = True
+                guard = self._get_sharing_guard()
+                if guard is not None:
+                    try:
+                        guard.forget_peer(self.Name, peer.id)
+                    except Exception:
+                        current_app.logger.exception("Could not remove deleted peer's sharing history")
                 # Policy/share cleanup happens AFTER successful peer deletion.
                 # A deleted, restricted user is no longer in searchPeer().
                 for job in peer.jobs:
@@ -953,6 +970,8 @@ class WireguardConfiguration:
 
             
 
+        return {row[0]: int(row[1]) for row in data_usage if len(row) == 3}
+
     @locked_peer_state
     def getPeersEndpoint(self):
         if not self.getStatus():
@@ -976,8 +995,16 @@ class WireguardConfiguration:
                 )
                 count += 2
 
+    @locked_peer_state
     def toggleConfiguration(self) -> tuple[bool, str] | tuple[bool, None]:
         self.getStatus()
+        guard = self._get_sharing_guard()
+        if guard is not None:
+            try:
+                guard.clear_interface(self.Name)
+            except Exception:
+                current_app.logger.exception("Could not clear previous sharing rules")
+                return False, "Could not reload sharing rules"
         if self.Status:
             try:
                 command = [f"{self.Protocol}-quick", "down", self.Name]
@@ -996,6 +1023,12 @@ class WireguardConfiguration:
                 return False, str(exc.output.strip().decode("utf-8"))
         self.__parseConfigurationFile()
         self.getStatus()
+        if self.Status and guard is not None:
+            try:
+                self.getPeers()
+                guard.tick(self)
+            except Exception:
+                current_app.logger.exception("Could not restore sharing rules")
         return True, None
 
     def getPeersList(self):
@@ -1189,6 +1222,9 @@ class WireguardConfiguration:
             self.toggleConfiguration()
         os.remove(self.configPath)
         self.__dropDatabase()
+        guard = self._get_sharing_guard()
+        if guard is not None:
+            guard.forget_interface(self.Name)
         return True
 
     @locked_peer_state
@@ -1232,6 +1268,9 @@ class WireguardConfiguration:
                 self.configPath,
                 os.path.join(self.__getProtocolPath(), f'{newConfigurationName}.conf')
             )
+            guard = self._get_sharing_guard()
+            if guard is not None:
+                guard.rename_interface(self.Name, newConfigurationName)
             self.deleteConfiguration()
         except Exception as e:
             current_app.logger.error(f"Failed to rename configuration.\nNew Configuration Name: {newConfigurationName}\nError: {str(e)}")
